@@ -10,6 +10,7 @@ import base64
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 PHONE = "加密后的"
@@ -182,7 +183,8 @@ CHAPTER_PAGE_URL = "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcou
 
 async def _fetch_chapter_page(session, params):
     async with session.get(CHAPTER_PAGE_URL, headers=headers, params=params) as response:
-        return etree.HTML(await response.text())
+        html = await response.text()
+    return etree.HTML(html), html
 
 
 def _iter_chapter_nodes(tree):
@@ -218,7 +220,7 @@ def _chapter_title(node):
 
 async def get_chapter_page(session, params):
     """返回整门课的章节 id 列表（兼容老调用）。"""
-    tree = await _fetch_chapter_page(session, params)
+    tree, html = await _fetch_chapter_page(session, params)
     ids, seen = [], set()
     for node in _iter_chapter_nodes(tree):
         cid = _chapter_id(node)
@@ -238,7 +240,7 @@ async def get_chapter_list(session, course_url) -> dict:
     if not params.get('courseid') or not params.get('clazzid'):
         return {"status": False, "message": "没能从课程链接里解析出 courseid/clazzid，可能是登录态失效了，请重新登录"}
 
-    tree = await _fetch_chapter_page(session, params)
+    tree, html = await _fetch_chapter_page(session, params)
     chapters, seen = [], set()
     for node in _iter_chapter_nodes(tree):
         cid = _chapter_id(node)
@@ -257,56 +259,163 @@ async def get_chapter_list(session, course_url) -> dict:
 async def get_resource_page(session, params):
     url = "https://mooc2-ans.chaoxing.com/mooc2-ans/coursedata/stu-datalist"
     async with session.get(url, headers=headers, params=params) as response:
-        tree = etree.HTML(await response.text())
-        # 拿到所有课件的objectid
-        objectid_list: list = tree.xpath("//ul/@objectid")
-        return objectid_list
+        html = await response.text()
+    tree = etree.HTML(html)
+    # 拿到所有课件的objectid
+    objectid_list = tree.xpath("//ul/@objectid") if tree is not None else []
+    if not objectid_list:
+        # 新版页面可能不给 @objectid，退回到从 HTML 里直接找
+        objectid_list = re.findall(r'objectid\s*=\s*["\']([0-9A-Za-z]{16,})["\']', html, re.I)
+    return objectid_list
 
 
-async def get_chapter_objectid(session, _params):
-    # 拿到32位objectid参数
-    url = "https://mooc1.chaoxing.com/mooc-ans/nodedetailcontroller/visitnodedetail"
-    async with session.get(url, headers=headers, params=_params) as response:
-        info = etree.HTML(await response.text()).xpath('//iframe/@data')
-        if len(info) != 0:
-            objectid = json.loads(info[0])['objectid']
-            return objectid
-        else:
-            return None
+
+KNOWLEDGE_CARDS_URL = "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards"
+MOOC1_HEADERS = {**headers, "Referer": "https://mooc1.chaoxing.com/",
+                 "Origin": "https://mooc1.chaoxing.com"}
+DOC_EXTS = ('.pdf', '.ppt', '.pptx', '.doc', '.docx', '.xls', '.xlsx', '.txt')
+_OBJECTID_32 = re.compile(r'"objectid"\s*:\s*"([0-9a-fA-F]{32})"')
 
 
-async def get_pdf_info(session, objectid):
-    # 通过objectid构建请求，获取pdf的最终下载链接
+def _cards_params(params, knowledge_id):
+    query = {
+        "clazzid": params.get("clazzid", ""),
+        "courseid": params.get("courseid", ""),
+        "knowledgeid": knowledge_id,
+        "num": "0",
+        "ut": "s",
+        "cpi": params.get("cpi", ""),
+        "v": "20160407-1",
+        "mooc2": "1",
+    }
+    if params.get("stuenc"):
+        query["enc"] = params["stuenc"]
+    return query
+
+
+async def get_knowledge_objectids(session, params, knowledge_id):
+    """一个章节/知识点可能挂多个卡片，用 knowledge/cards 一次把 objectid 全取出来。
+
+    注意：老的 nodedetailcontroller/visitnodedetail 现在对没进入课程上下文的请求
+    一律返回「该章节不能试读」，这条路径已经不可用了。
+    """
+    async with session.get(KNOWLEDGE_CARDS_URL, headers=MOOC1_HEADERS,
+                           params=_cards_params(params, knowledge_id)) as response:
+        html = await response.text()
+    found = _OBJECTID_32.findall(html or '')
+    ordered, seen = [], set()
+    for oid in found:
+        oid = oid.lower()
+        if oid not in seen:
+            seen.add(oid)
+            ordered.append(oid)
+    return ordered
+
+
+def _safe_filename(name: str) -> str:
+    name = re.sub(r'[\\/:*?"<>|]', '_', (name or '').strip())
+    return name or 'unnamed'
+
+
+async def get_file_info(session, objectid):
+    """通过 objectid 取文件名和下载地址，只保留文档类课件。"""
     url = f"https://mooc1.chaoxing.com/ananas/status/{objectid}"
-    # 这里必须指明referer
     _headers = {
         "Referer": "https://mooc1.chaoxing.com/ananas/modules/video/index.html?v=2024-1128-1842",
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 "
-                      "Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/130.0.0.0 Safari/537.36",
     }
     async with session.get(url, headers=_headers) as response:
-        res = await response.json()
-    if "pdf" in res.keys():
-        return res['filename'], res['pdf']
-    else:
+        res = await response.json(content_type=None)
+    if not isinstance(res, dict):
         return None
+    filename = (res.get('filename') or '').strip()
+    if os.path.splitext(filename)[1].lower() not in DOC_EXTS:
+        return None
+    link = res.get('pdf') or res.get('download') or res.get('http')
+    if not link:
+        return None
+    return {"objectid": objectid, "filename": _safe_filename(filename), "url": link,
+            "size": res.get('length') or 0, "pagenum": res.get('pagenum') or 0}
 
 
-async def download_pdf(session, save_home_path, filename: str, pdf_url: str):
-    # 判断文件名后缀是否正确,以url后缀为准
-    url_extension = pdf_url.rsplit('.', 1)[-1]
-    if url_extension not in filename:
-        filename = filename.rsplit('.', 1)[0] + '.' + url_extension
-    # 通过下载链接下载pdf，这里使用分块下载
-    async with session.get(pdf_url, headers=headers) as response:
-        path = fr"{save_home_path}\{filename}"
-        with open(path, 'wb') as fp:
-            print(f'下载中:{filename}')
+async def collect_objectids(session, params, content_type, chapter_ids=None):
+    if content_type == "chapter":
+        if chapter_ids:
+            knowledgeids = [str(c).strip() for c in chapter_ids if str(c).strip()]
+        else:
+            knowledgeids = await get_chapter_page(session, params)
+        if not knowledgeids:
+            return [], "未找到有效章节！", []
+        results = await asyncio.gather(
+            *[get_knowledge_objectids(session, params, k) for k in knowledgeids],
+            return_exceptions=True)
+        objectids, seen = [], set()
+        for item in results:
+            if isinstance(item, BaseException):
+                print("[debug] 取卡片失败:", type(item).__name__, item)
+                continue
+            for oid in item:
+                if oid not in seen:
+                    seen.add(oid)
+                    objectids.append(oid)
+        return objectids, None, knowledgeids
+    if content_type == "resource":
+        ids = [i for i in await get_resource_page(session, params) if isinstance(i, str)]
+        return ids, None, []
+    return [], f"未知的下载类型: {content_type}", []
+
+
+async def collect_files(session, course_url, content_type, chapter_ids=None):
+    """只枚举、不下载：返回这门（或这几章）里所有可下载的文档。"""
+    params = await get_course_params(session, course_url)
+    print("params: ", params)
+    if not params.get('courseid') or not params.get('clazzid'):
+        return {"status": False, "message": "没能从课程链接里解析出 courseid/clazzid，请重新登录后再试",
+                "files": []}
+
+    objectids, error, knowledgeids = await collect_objectids(session, params, content_type, chapter_ids)
+    if error:
+        return {"status": False, "message": error, "files": []}
+    if not objectids:
+        return {"status": False, "message": "未找到有效课件！（章节卡片里没有取到 objectid）", "files": []}
+
+    infos = await asyncio.gather(*[get_file_info(session, oid) for oid in objectids],
+                                 return_exceptions=True)
+    files = []
+    for oid, info in zip(objectids, infos):
+        if isinstance(info, dict):
+            files.append(info)
+        elif isinstance(info, BaseException):
+            print("[debug] 取文件信息失败:", oid, type(info).__name__, info)
+    if not files:
+        return {"status": False,
+                "message": f"取到 {len(objectids)} 个 objectid，但都不带可下载的文档地址（可能是视频/习题）",
+                "files": []}
+    return {"status": True, "files": files, "objectids": len(objectids), "params": dict(params)}
+
+
+async def download_file(session, save_home_path, info):
+    filename = info["filename"]
+    link = info["url"]
+    path = os.path.join(save_home_path, filename)
+    expected = info.get("size") or 0
+    if expected and os.path.isfile(path) and os.path.getsize(path) == expected:
+        print(f"跳过（已存在且大小一致）: {filename}")
+        return filename
+    print(f"下载中: {filename}")
+    tmp_path = path + ".part"
+    async with session.get(link, headers=headers) as response:
+        response.raise_for_status()
+        with open(tmp_path, 'wb') as fp:
             while True:
-                chunk = await response.content.read(1024)
+                chunk = await response.content.read(64 * 1024)
                 if not chunk:
                     break
                 fp.write(chunk)
+    os.replace(tmp_path, path)
+    print(f"完成: {filename}")
+    return filename
 
 
 # 下面为封装函数
@@ -320,9 +429,11 @@ async def login_task(session, phone, pwd):
     return {"status": True, "courses": courses_info}
 
 
-async def download_task(session, course_url, content_type, save_home_path, chapter_ids=None):
+async def download_task(session, course_url, content_type, save_home_path, chapter_ids=None,
+                        keyword=None, only=None, exts=None):
     # content_type = chapter / resource
     # chapter_ids: 只下这几章（前端勾选的结果）；为空则整门课
+    # only: 只下这些文件名（精确匹配）；exts: 只下这些扩展名，如 ['pptx']
     # 先检查下保存路径有没有问题!
     # 如果有扩展名视为文件路径
     if os.path.isfile(save_home_path) or os.path.splitext(save_home_path)[1]:
@@ -343,58 +454,36 @@ async def download_task(session, course_url, content_type, save_home_path, chapt
     except OSError as e:
         return (f"保存目录不可写（{type(e).__name__}: {e}）\n"
                 f"可能原因：① 同名的文件正在被其他程序占用；"
-                f"② 被 Windows「受控文件夹访问」这类安全策略拦截；③ 当前用户对目录没有写权限。\n"
+                f"② 被系统的文件夹保护策略拦截；③ 当前用户对目录没有写权限。\n"
                 f"建议换一个自己新建的、确认可写的目录再试。")
-    # 请求指定课程url获取新的请求参数
-    params = await get_course_params(session, course_url)
-    print("params: ", params)
-    if not params.get('courseid') or not params.get('clazzid'):
-        return "没能从课程链接里解析出 courseid/clazzid，请重新登录后再试"
-    # 章节页面需要多一步获取konwledgeid再得到objectid
-    if content_type == "chapter":
-        if chapter_ids:
-            knowledgeids = [str(cid).strip() for cid in chapter_ids if str(cid).strip()]
-            print("用户勾选的章节: ", knowledgeids)
-        else:
-            # 使用参数构造获取所有章节id的请求
-            knowledgeids = await get_chapter_page(session, params)
-            print("knowledgeids: ", knowledgeids)
-        if not knowledgeids:
-            return "未找到有效章节！"
-        # 每个章节分别发送请求
-        objectid_tasks = []
-        for knowid in knowledgeids:
-            _params = {"courseId": params["courseid"],
-                       "knowledgeId": str(knowid).strip('cur')}
-            objectid_tasks.append(get_chapter_objectid(session, _params))
-        objectid_list = await asyncio.gather(*objectid_tasks, return_exceptions=True)
-    elif content_type == "resource":
-        objectid_list = await get_resource_page(session, params)
-    else:
-        return f"未知的下载类型: {content_type}"
+    # 请求指定课程url获取新的请求参数（collect_files 内部会做，这里只做路径检查）
+    collected = await collect_files(session, course_url, content_type, chapter_ids)
+    if not collected.get("status"):
+        return collected.get("message") or "未找到有效课件！"
 
-    if not any(x for x in objectid_list if isinstance(x, str)):
-        return "未找到有效课件！"
-    print(objectid_list)
+    files = collected["files"]
+    if keyword:
+        kw = keyword.strip()
+        files = [f for f in files if kw and kw in f["filename"]]
+        if not files:
+            return f"没有文件名包含「{keyword}」的课件（总共找到 {len(collected['files'])} 个文档）"
+    if exts:
+        wanted = {e.lower().lstrip('.') for e in exts}
+        files = [f for f in files if f["filename"].rsplit('.', 1)[-1].lower() in wanted]
+    if only:
+        wanted_names = {str(n) for n in only}
+        files = [f for f in files if f["filename"] in wanted_names]
+    if not files:
+        return "筛选后没有可下载的文件"
 
-    # 获取下载地址和文件名
-    pdf_info_task = []
-    for objectid in objectid_list:
-        if objectid and isinstance(objectid, str):
-            pdf_info_task.append(get_pdf_info(session, objectid))
-    pdf_name_url_list = await asyncio.gather(*pdf_info_task, return_exceptions=True)
-    print(pdf_name_url_list)
-    # 下载所有文件
-    download_tasks = []
-    name_url: None | tuple
-    for name_url in pdf_name_url_list:
-        if isinstance(name_url, tuple) and len(name_url) == 2:
-            filename, pdf_url = name_url
-            download_tasks.append(download_pdf(session, save_home_path, filename, pdf_url))
-    if not download_tasks:
-        return "没找到可下载的 PDF：这门课的课件可能不是 PDF 格式（当前只支持 PDF）"
+    print(f"准备下载 {len(files)} 个文件")
+    semaphore = asyncio.Semaphore(6)
 
-    results = await asyncio.gather(*download_tasks, return_exceptions=True)
+    async def _limited(info):
+        async with semaphore:
+            return await download_file(session, save_home_path, info)
+
+    results = await asyncio.gather(*[_limited(f) for f in files], return_exceptions=True)
     ok = sum(1 for r in results if not isinstance(r, BaseException))
     failed = [r for r in results if isinstance(r, BaseException)]
     print(f"下载完成 {ok} 个，失败 {len(failed)} 个")

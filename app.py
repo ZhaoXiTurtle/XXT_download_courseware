@@ -3,7 +3,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 from XXT_download_file import (login, download_task, get_qrcode, check_qrcode_status,
-                               get_all_course_inf, get_chapter_list)
+                               get_all_course_inf, get_chapter_list, collect_files)
 import aiohttp
 # import asyncio
 import traceback
@@ -94,6 +94,21 @@ async def get_chapters_route(url: str, session: aiohttp.ClientSession = Depends(
                                      "message": f"{type(e).__name__}: {e}"})
 
 
+# 只枚举不下载：看看这门（这几章）里到底有哪些文件
+@app.post("/preview")
+async def preview_route(request: Request, session: aiohttp.ClientSession = Depends(get_session)):
+    data = await request.json()
+    courseUrl = data.get("url")
+    content_type = data.get("type")
+    chapters = data.get("chapters") or None
+    try:
+        result = await collect_files(session, courseUrl, content_type, chapters)
+        return JSONResponse(content=result)
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse(content={"status": False, "message": f"{type(e).__name__}: {e}", "files": []})
+
+
 @app.post("/download")
 async def download_route(request: Request, session: aiohttp.ClientSession = Depends(get_session)):
     data = await request.json()
@@ -101,8 +116,11 @@ async def download_route(request: Request, session: aiohttp.ClientSession = Depe
     content_type = data.get("type")
     savePath = data.get("path")
     chapters = data.get("chapters") or None
+    keyword = data.get("keyword") or None
+    only = data.get("only") or None
+    exts = data.get("exts") or None
     try:
-        result = await download_task(session, courseUrl, content_type, savePath, chapters)
+        result = await download_task(session, courseUrl, content_type, savePath, chapters, keyword, only, exts)
         return JSONResponse(content={"message": result})
     except Exception as e:
         # 控制台留下完整堆栈，页面只回一句可读的原因
